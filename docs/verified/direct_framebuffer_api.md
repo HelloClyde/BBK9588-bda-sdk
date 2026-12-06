@@ -26,6 +26,8 @@ typedef struct bda_gui_framebuffer {
     u32 height;
     u32 stride_bytes;
     u32 rotate_180;
+    u32 flip_vertical;
+    u32 support_level;
 } bda_gui_framebuffer_t;
 
 int bda_gui_framebuffer_acquire(
@@ -47,12 +49,50 @@ int bda_gui_framebuffer_present_rgb565(
 
 - GUI `+0x6b0` 返回 KSEG0 或 KSEG1 地址。
 - 地址 32-bit 对齐、物理地址非零，且完整 framebuffer 不越过 KSEG 物理地址范围。
-- GUI `+0x738` 返回 `0x130` 或 `0x131`。
+- 基线路径的 GUI `+0x738` 返回 `0x130` 或 `0x131`；`0x140` 仅按下述精确绑定接受。
 
 SDK 不固定 framebuffer 物理地址；成功后的 `pixels` 指向系统返回地址所对应的
 uncached KSEG1 alias。尺寸固定为 240×320，stride 固定为 480 byte。`0x130`
 表示提交时需要旋转 180 度，`0x131` 表示正向复制。公开 wrapper 负责方向补偿、
 两像素 32-bit 写入和结束时的 MIPS `sync`。
+
+## 9688 V2.32 / JZ4730 精确绑定（STATIC_CANDIDATE）
+
+这是已存在 framebuffer ABI 的候选固件绑定，**尚未通过 9688 真机闭环**，也不是
+完整 9688 模拟器验证。`support_level` 为
+`BDA_GUI_FRAMEBUFFER_SUPPORT_STATIC_CANDIDATE`；原有 `0x130/0x131` 路径为
+`BDA_GUI_FRAMEBUFFER_SUPPORT_BASELINE_LAYOUT`，失败时为 `SUPPORT_NONE`。
+
+目标原始 `C100.bin` SHA256：
+`b18ce485a6ca6a8ea9ef5e3963d5970188ff7a2aeb4a6d4e58fe43625f49e514`。
+不得仅因为 GUI `+0x738` 返回 `0x140` 就接受其他固件。新增分支同时核对：
+
+- 公共机型/芯片识别为 9688/JZ4730，且 GUI 表、两个 getter 入口匹配目标。
+- 八处完整不可变代码/设备布局区域的 CRC32；运行时门禁不是完整镜像认证。
+- 当前 240×320、16-bit 布局，以及从 GUI 动态取得的完整 153600-byte RAM 范围。
+- 原厂绘图层的扫描指针与 GUI 指针一致，LCD 已启用，当前 DMA descriptor 为
+  自环、同一像素源、38400-word 帧长，且采样前后稳定。
+
+原厂扫描初始化 `0x801340d0` 将 GPIO 输入查询的布尔值锁存；原厂像素函数
+`0x80134150` 始终翻转 Y，只在该锁存值为 1 时翻转 X。因此 `0x140` **不是足够的
+方向信息**：锁存值为 1 时 `rotate_180=1, flip_vertical=0`，为 0 时
+`rotate_180=0, flip_vertical=1`。SDK 使用同一锁存状态，不再次改变 GPIO。
+`flip_vertical` 表示仅上下翻转；不能同时设置它和 `rotate_180`。
+
+离线验证执行原厂 buffer setup、descriptor builder、扫描初始化和像素函数，
+再执行交叉编译后的 SDK acquire/present。两种 GPIO 状态下，四角、边缘、中心及
+散布标记生成的**整帧字节**与原厂像素函数一致，边界哨兵未被覆盖；地址迁移、
+代码改动、错误机型、异常布局和 DMA 拒绝测试也通过。记录见
+[`reverse/docs/framebuffer_9688_jz4730.md`](../../reverse/docs/framebuffer_9688_jz4730.md)。
+
+新增字段位于结构尾部。所有使用该结构的应用/模块须用同一版头文件重新编译，
+不支持新旧大小混用。旧 BDA 内联了旧版判断，单独替换 SDK 文件不会改变旧 BDA。
+
+真机检查使用本例重新构建的 `DirectFramebuffer.bda`：启动后应显示动态色带，
+竖屏源图的左上红、右上绿、左下蓝、右下黄；按 Escape 应返回桌面。示例在绘图前
+写一次 `A:\DIRECTFB.TXT`，记录返回值、地址、尺寸、stride、方向和支持等级。
+新绑定的 `SUPPORT_LEVEL=0x00000001` 仍表示候选，不能当作真机验证结果。
+模态窗口、退出生命周期和每帧实际耗时仍需 9688 真机检查；不匹配时必须回退。
 
 ## 使用方式
 
@@ -99,7 +139,7 @@ unique_pixel_values = 10
 在全新 NAND 中连续采集的 4 张画面哈希均不相同；实体 Escape 触发
 `frame_stop -> frame_release`，随后只在关闭阶段运行事件泵，程序成功回到系统菜单。
 
-验证 BDA SHA-256：
+原 C200 基线验证 BDA SHA-256（不是本次候选构建）：
 
 ```text
 5ebf5d14d0fbb7ee257001117a24ee57077672967bf22de17bc0ad263cc77462

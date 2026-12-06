@@ -10,6 +10,40 @@ static bda_gui_framebuffer_t g_framebuffer;
 static u16 *g_pixels;
 static volatile int g_detached;
 
+/* A diagnostic is written once, before drawing; never write files per frame. */
+static void record_layout(int result)
+{
+    char text[256];
+    char *out = text;
+    static const char *const names[] = {"RESULT", "PIXELS", "WIDTH", "HEIGHT", "STRIDE",
+        "ROTATE180", "FLIP_VERTICAL", "SUPPORT_LEVEL"};
+    u32 values[8];
+    u32 i;
+    int file;
+    static const char hex[] = "0123456789ABCDEF";
+    values[0] = (u32)result;
+    values[1] = (u32)g_framebuffer.pixels;
+    values[2] = g_framebuffer.width; values[3] = g_framebuffer.height;
+    values[4] = g_framebuffer.stride_bytes;
+    values[5] = g_framebuffer.rotate_180;
+    values[6] = g_framebuffer.flip_vertical;
+    values[7] = g_framebuffer.support_level;
+    for (i = 0u; i < 8u; ++i) {
+        const char *name = names[i];
+        int shift;
+        while (*name) *out++ = *name++;
+        *out++ = '='; *out++ = '0'; *out++ = 'x';
+        for (shift = 28; shift >= 0; shift -= 4)
+            *out++ = hex[(values[i] >> shift) & 15u];
+        *out++ = '\r'; *out++ = '\n';
+    }
+    file = bda_fs_fopen_raw("A:\\DIRECTFB.TXT", "wb");
+    if (bda_fs_file_is_valid(file)) {
+        (void)bda_fs_write_raw(file, text, (u32)(out - text));
+        (void)bda_fs_close_raw(file);
+    }
+}
+
 static u16 rgb565(u32 red, u32 green, u32 blue)
 {
     return (u16)(
@@ -40,6 +74,16 @@ static void render_pattern(u32 phase)
             if (((x / 12) + (y / 12) + (int)phase) % 2 == 0 &&
                 y >= 112 && y < 208)
                 color = rgb565(14, 20, 26);
+            /* Large, stable RGB/Y corner markers for physical orientation. */
+            if (x >= 8 && x < 24 && y >= 8 && y < 24)
+                color = rgb565(255, 0, 0);
+            if (x >= SCREEN_WIDTH-24 && x < SCREEN_WIDTH-8 && y >= 8 && y < 24)
+                color = rgb565(0, 255, 0);
+            if (x >= 8 && x < 24 && y >= SCREEN_HEIGHT-24 && y < SCREEN_HEIGHT-8)
+                color = rgb565(0, 0, 255);
+            if (x >= SCREEN_WIDTH-24 && x < SCREEN_WIDTH-8 &&
+                y >= SCREEN_HEIGHT-24 && y < SCREEN_HEIGHT-8)
+                color = rgb565(255, 255, 0);
             g_pixels[y * SCREEN_WIDTH + x] = color;
         }
     }
@@ -72,6 +116,7 @@ int bda_main(void)
     u32 phase = 0;
     u32 close_wait = 0;
     int close_requested = 0;
+    int acquire_result;
 
     bda_memset(&descriptor, 0, sizeof(descriptor));
     bda_memset(&message, 0, sizeof(message));
@@ -90,7 +135,9 @@ int bda_main(void)
         return 2;
     }
     (void)bda_gui_frame_activate(g_frame, 0x100u);
-    if (bda_gui_framebuffer_acquire(&g_framebuffer) != 0) {
+    acquire_result = bda_gui_framebuffer_acquire(&g_framebuffer);
+    record_layout(acquire_result);
+    if (acquire_result != 0) {
         (void)bda_msgbox("DirectFB", "Framebuffer layout rejected.");
         close_requested = 1;
     }
