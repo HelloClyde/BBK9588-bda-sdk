@@ -16,6 +16,7 @@
 #define BDA_GUI_FRAMEBUFFER_SUPPORT_STATIC_CANDIDATE 1u
 /* The existing C200 layout contract; not a new per-firmware hardware claim. */
 #define BDA_GUI_FRAMEBUFFER_SUPPORT_BASELINE_LAYOUT  2u
+/* Reference image used by offline tests; not a runtime firmware allowlist. */
 #define BDA_GUI_FRAMEBUFFER_9688_JZ4730_RAW_SHA256 \
     "b18ce485a6ca6a8ea9ef5e3963d5970188ff7a2aeb4a6d4e58fe43625f49e514"
 
@@ -29,69 +30,22 @@ typedef struct bda_gui_framebuffer {
     u32 support_level;
 } bda_gui_framebuffer_t;
 
-/* Exact 9688 V2.32/JZ4730 binding. CRCs cover complete immutable routines,
- * not mutable screen globals. The source image SHA256 is recorded above;
- * the runtime gate is a compatibility check, not whole-image authentication.
+/* Validate the active JZ4730 scan, using controller registers rather than
+ * private firmware globals. GUI metrics/RGB queries validate its layout.
  */
-static inline u32 bda_gui_internal_framebuffer_crc32(u32 address, u32 size) {
-    const volatile u8 *p = (const volatile u8 *)address;
-    u32 crc = 0xffffffffu;
-    u32 index;
-    u32 bit;
-    for (index = 0u; index < size; ++index) {
-        crc ^= p[index];
-        for (bit = 0u; bit < 8u; ++bit)
-            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
-    }
-    return ~crc;
-}
-
-static inline int bda_gui_internal_framebuffer_9688_jz4730(
-    void *table, void *buffer_api, void *query_api, u32 physical,
-    u32 *mirror_x
-) {
-    static const struct {
-        u32 address, size, crc32;
-    } guards[] = {
-        {0x80007294u, 0x0cu, 0x0b461673u}, /* buffer getter */
-        {0x8001959cu, 0x08u, 0x73c011d7u}, /* model/layout query */
-        {0x800072acu, 0x19cu, 0xefdb71b6u}, /* LCD buffer setup */
-        {0x80007444u, 0x148u, 0xdcd45cb7u}, /* DMA descriptor builder */
-        {0x801340d0u, 0x58u, 0xe89f0770u}, /* native scan-buffer init */
-        {0x80134150u, 0x68u, 0x42670343u}, /* native pixel mapping */
-        {0x80009d00u, 0x14u, 0xa546eab8u}, /* GPIO mirror query */
-        {0x8049f710u, 0x10u, 0x5aca2bc6u} /* 240/320/16 device */
-    };
+static inline int bda_gui_internal_framebuffer_4730_scan(u32 physical) {
     bda_hardware_info_t hardware;
-    const volatile u32 *layout = (const volatile u32 *)0x8037f9d4u;
     const volatile u32 *lcd = (const volatile u32 *)0xb3050000u;
     const volatile u32 *descriptor;
     u32 descriptor_address, source, command, next;
-    u32 index;
-    u32 native_mirror;
 
-    if ((u32)table != 0x8025d4a0u ||
-        (u32)buffer_api != 0x80007294u ||
-        (u32)query_api != 0x8001959cu)
-        return -1;
     bda_detect_hardware(&hardware);
     if (hardware.device_model != BDA_DEVICE_MODEL_9688 ||
         hardware.chip_model != BDA_CHIP_MODEL_JZ4730)
         return -1;
-    for (index = 0u; index < sizeof(guards) / sizeof(guards[0]); ++index) {
-        if (bda_gui_internal_framebuffer_crc32(
-                guards[index].address, guards[index].size
-            ) != guards[index].crc32)
-            return -1;
-    }
-    if (layout[0] != 240u || layout[1] != 320u || layout[2] != 16u ||
-        physical < 0x4000u ||
+    if (physical < 0x4000u ||
         physical > 0x02000000u - BDA_GUI_FRAMEBUFFER_SIZE_BYTES ||
-        ((*(const volatile u32 *)0x804d9870u) & 0x1fffffffu) != physical ||
         !(lcd[0x30u / 4u] & 8u))
-        return -1;
-    native_mirror = *(const volatile u8 *)0x804d9874u;
-    if (native_mirror > 1u)
         return -1;
     descriptor_address = lcd[0x40u / 4u] & 0x1fffffffu;
     if ((descriptor_address & 15u) != 0u || descriptor_address < 0x4000u ||
@@ -106,11 +60,34 @@ static inline int bda_gui_internal_framebuffer_9688_jz4730(
     /* Reject a descriptor changed while it was being sampled. */
     if ((lcd[0x40u / 4u] & 0x1fffffffu) != descriptor_address ||
         descriptor[0] != next || descriptor[1] != source ||
-        descriptor[3] != command)
+        descriptor[3] != command || !(lcd[0x30u / 4u] & 8u))
         return -1;
-    /* Native 0x80134150 always flips Y, and flips X only when the GPIO
-     * value latched by 0x801340d0 is one. Do not infer this from 0x140. */
-    *mirror_x = native_mirror;
+    return 0;
+}
+
+static inline int bda_gui_internal_framebuffer_layout(void *table) {
+    typedef u32 (*metric_fn_t)(u32, u32);
+    typedef u32 (*rgb_fn_t)(u32, u32, u32, u32);
+    metric_fn_t metric = (metric_fn_t)bda_sdk_internal_api(
+        table, BDA_SDK_INTERNAL_GUI_DISPLAY_METRIC
+    );
+    rgb_fn_t rgb = (rgb_fn_t)bda_sdk_internal_api(
+        table, BDA_SDK_INTERNAL_GUI_RGB
+    );
+    if (!metric || (u32)metric == 0xffffffffu ||
+        !rgb || (u32)rgb == 0xffffffffu)
+        return -1;
+    /* The supported scan remains tightly packed 240x320 RGB565, not an
+     * arbitrary 16-bit surface. Reject RGB555 and swapped channel layouts. */
+    if (metric(0u, 1u) != BDA_GUI_FRAMEBUFFER_WIDTH ||
+        metric(0u, 2u) != BDA_GUI_FRAMEBUFFER_HEIGHT ||
+        metric(0u, 5u) != 16u || metric(0u, 6u) != 2u ||
+        rgb(0u, 0u, 0u, 0u) != 0x0000u ||
+        rgb(0u, 255u, 0u, 0u) != 0xf800u ||
+        rgb(0u, 0u, 255u, 0u) != 0x07e0u ||
+        rgb(0u, 0u, 0u, 255u) != 0x001fu ||
+        rgb(0u, 255u, 255u, 255u) != 0xffffu)
+        return -1;
     return 0;
 }
 
@@ -147,11 +124,15 @@ static inline int bda_gui_framebuffer_acquire(
     void *table;
     void *buffer_api;
     void *orientation_api;
+    orientation_fn_t mirror_api = 0;
     u32 address;
     u32 segment;
     u32 physical;
     u32 orientation;
     u32 mirror_x = 0u;
+    u32 rotate_180;
+    u32 flip_vertical = 0u;
+    u32 support_level;
 
     if (!framebuffer)
         return -1;
@@ -186,25 +167,38 @@ static inline int bda_gui_framebuffer_acquire(
         return -1;
 
     if (orientation == 0x140u) {
-        if (bda_gui_internal_framebuffer_9688_jz4730(
-                table, buffer_api, orientation_api, physical, &mirror_x
-            ) != 0)
+        mirror_api = (orientation_fn_t)bda_sdk_internal_api(
+            table, BDA_SDK_INTERNAL_GUI_SCREEN_MIRROR
+        );
+        if (!mirror_api || (u32)mirror_api == 0xffffffffu)
             return -1;
-        framebuffer->rotate_180 = mirror_x;
-        framebuffer->flip_vertical = !mirror_x;
-        framebuffer->support_level =
-            BDA_GUI_FRAMEBUFFER_SUPPORT_STATIC_CANDIDATE;
+        mirror_x = mirror_api();
+        if (mirror_x > 1u)
+            return -1;
+        rotate_180 = mirror_x;
+        flip_vertical = !mirror_x;
+        support_level = BDA_GUI_FRAMEBUFFER_SUPPORT_STATIC_CANDIDATE;
     } else {
         if (orientation != 0x130u && orientation != 0x131u)
             return -1;
-        framebuffer->rotate_180 = orientation == 0x130u;
-        framebuffer->support_level = BDA_GUI_FRAMEBUFFER_SUPPORT_BASELINE_LAYOUT;
+        rotate_180 = orientation == 0x130u;
+        support_level = BDA_GUI_FRAMEBUFFER_SUPPORT_BASELINE_LAYOUT;
     }
+
+    if (bda_gui_internal_framebuffer_layout(table) != 0 ||
+        (mirror_api && bda_gui_internal_framebuffer_4730_scan(physical) != 0) ||
+        ((buffer_fn_t)buffer_api)() != (void *)address ||
+        ((orientation_fn_t)orientation_api)() != orientation ||
+        (mirror_api && mirror_api() != mirror_x))
+        return -1;
 
     framebuffer->pixels = (volatile u16 *)(0xa0000000u | physical);
     framebuffer->width = BDA_GUI_FRAMEBUFFER_WIDTH;
     framebuffer->height = BDA_GUI_FRAMEBUFFER_HEIGHT;
     framebuffer->stride_bytes = BDA_GUI_FRAMEBUFFER_STRIDE_BYTES;
+    framebuffer->rotate_180 = rotate_180;
+    framebuffer->flip_vertical = flip_vertical;
+    framebuffer->support_level = support_level;
     return 0;
 }
 

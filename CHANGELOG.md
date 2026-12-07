@@ -5,11 +5,13 @@ All notable SDK and packer changes are recorded here. The project follows
 
 ## Unreleased
 
-- Add an exact 9688 V2.32/JZ4730 direct-framebuffer compatibility binding,
-  marked STATIC_CANDIDATE. Gate it by hardware identification, complete
-  routine CRCs, live layout and DMA descriptor checks; preserve the native
-  latched horizontal mirror and vertical flip. Include compiled-MIPS/native
-  pixel-oracle tests and a diagnostic BDA. Physical 9688 validation is pending.
+- Query framebuffer dimensions, pixel size, RGB565 encoding and orientation
+  through dynamic GUI entries. Remove the 9688/JZ4730 framebuffer ROM-address
+  and CRC allowlist; retain hardware, RAM and stable DMA checks for its 0x140
+  path. Reject changing buffer/direction queries and incompatible formats.
+  Include ROM-free compiled-MIPS CI tests, four-ROM offline query coverage,
+  native pixel-oracle tests and a rebuilt diagnostic BDA. The 9688 path remains
+  STATIC_CANDIDATE pending physical validation.
 
 - Add exact-ROM 9688 V2.32 camera and firmware-owned WAV recording modules,
   including public aggregate headers, bounded camera warmup, asynchronous

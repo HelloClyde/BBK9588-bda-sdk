@@ -1,7 +1,7 @@
 # BDA 逆向研究文档
 
-- [9688 JZ4730 framebuffer 绑定](framebuffer_9688_jz4730.md)：原厂像素映射、
-  精确固件门禁及交叉编译 SDK 离线比对；真机仍为静态候选。
+- [9688 JZ4730 framebuffer 查询](framebuffer_9688_jz4730.md)：统一 GUI 尺寸、RGB565
+  与方向查询、DMA 校验及交叉编译 SDK 离线比对；真机仍为静态候选。
 
 本目录保存静态推断、候选 ABI、探针进度和未完成验证的开发笔记，不属于公开 SDK。
 开发者应优先阅读 [`docs/`](../../docs/README.md) 和已验证示例

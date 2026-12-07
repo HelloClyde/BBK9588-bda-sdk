@@ -91,6 +91,17 @@ int fb_present(const bda_gui_framebuffer_t *p, const u16 *s) {
         self.call(0x801340d0)  # real getter + GPIO query + direction latch
         self.put(0xb3050030, 8)
         self.put(0xb3050040, 0x004aa820)
+        # Build the original GUI backend, stubbing only physical panel init.
+        self.put(0x804a9840, 0x803e2c60)
+        hardware_init = struct.unpack_from('<I', self.raw, 0x8049f720-0x80004000)[0]
+        from unicorn import UC_HOOK_CODE
+        def stub_panel(uc, address, size, user):
+            uc.reg_write(UC_MIPS_REG_V0, 0)
+            uc.reg_write(UC_MIPS_REG_PC, uc.reg_read(UC_MIPS_REG_RA))
+        hook = self.uc.hook_add(UC_HOOK_CODE, stub_panel, begin=hardware_init, end=hardware_init)
+        self.call(0x800b3c10, 0x803e2d40)
+        self.uc.hook_del(hook)
+        self.put(0x80a09bd0, 0x803e2d40)
         self.put(0x81c00004, 0x8025d4a0)
         for address, data in self.segments:
             self.uc.mem_write(address & 0x1fffffff, data)
@@ -148,32 +159,24 @@ int fb_present(const bda_gui_framebuffer_t *p, const u16 *s) {
         self.put(0x800195a0, 0x24020141)  # original getter now returns unknown 0x141
         self.assertEqual(self.acquire(), 0xffffffff)
 
-    def test_full_code_guards_reject_mutation(self):
-        for address in (0x80007294, 0x8001959c, 0x800072ac, 0x80007444,
-                        0x801340d0, 0x80134150, 0x80009d00, 0x8049f710):
-            with self.subTest(address=hex(address)):
-                self.setup_model()
-                # Getter changes remain valid instructions; other guarded code
-                # is not executed by acquire and can be changed byte-for-byte.
-                if address == 0x80007294:
-                    self.put(0x8000729c, 0x8c42fa04)  # return the palette buffer
-                elif address == 0x8001959c:
-                    self.put(0x800195a0, 0x24020141)
-                else:
-                    p = address & 0x1fffffff
-                    self.uc.mem_write(p, bytes([self.uc.mem_read(p, 1)[0] ^ 1]))
-                self.assertEqual(self.acquire(), 0xffffffff)
-                self.assertEqual(self.description(), (0,)*7)
+    def test_private_globals_and_unrelated_rom_changes_do_not_gate_acquire(self):
+        self.setup_model()
+        for address in (0x8037f9d4, 0x804d9870, 0x804d9874, 0x80134150):
+            self.put(address, 0)
+        relocated = 0x81800000
+        self.uc.mem_write(relocated & 0x1fffffff, bytes(self.uc.mem_read(0x25d4a0, 0x754)))
+        self.put(0x81c00004, relocated)
+        self.assertEqual(self.acquire(), 0)
+        self.assertEqual(self.description(), (0xa1f82000,240,320,480,1,0,1))
 
     def test_bad_runtime_layouts_and_dma_are_rejected(self):
         for address, value in (
-            (0x8037f9d4, 320), (0x8037f9d8, 240), (0x8037f9dc, 32),
+            (0x803e2d40, 320), (0x803e2d44, 240), (0x803e2d54, 32),
             (0x8037fa08, 0xa1f82002), (0x8037fa08, 0xa1fffffc),
-            (0x804d9870, 0xa1e00000), (0xb3050030, 0),
+            (0xb3050030, 0),
             (0xb3050040, 0x004aa824), (0xb3050040, 0x01fffff0),
             (0x804aa820, 0x004aa830), (0x804aa824, 0x01f82004),
             (0x804aa82c, 0xd0009600), (0x804aa82c, 0xc0009500),
-            (0x804d9874, 2),
         ):
             with self.subTest(address=hex(address), value=hex(value)):
                 self.setup_model()
@@ -198,6 +201,48 @@ int fb_present(const bda_gui_framebuffer_t *p, const u16 *s) {
         self.put(self.descriptor+20, 1)  # incompatible simultaneous 180 + vertical flags
         self.assertEqual(self.call(self.symbols['fb_present'], self.descriptor,self.source), 0xffffffff)
         self.assertEqual(bytes(self.uc.mem_read(self.buffer,self.size)), before)
+
+    def test_original_queries_on_other_local_firmwares(self):
+        cases = [
+            ('BBK9588_FIRMWARE', '02a16107b11a3281067871c6fe3d4c289c910d8dfa9924573dd87f00351d6525',
+             0x80280e60, 0x803ada00, 0x80474030),
+            ('BBK9588_FIRMWARE_JZ4730', 'c7a4ba34d5a4c006f88b7e9e0c0a991b2b1e7a1ec8896859f0cc3dfb18e44270',
+             0x80253f90, 0x803b27d0, 0x8047900c),
+            ('BBK9688_FIRMWARE_JZ4740', '7ec707b69a1f4fa7016856b2eba6900412d02d7daefc8b4d11654c63731abca0',
+             0x8029c0a0, 0x803e3020, 0x804a9b64),
+        ]
+        ran = 0
+        from unicorn import UC_HOOK_CODE
+        for env, expected, gui, backend, backend_global in cases:
+            if not os.environ.get(env): continue
+            with self.subTest(firmware=env):
+                raw = Path(os.environ[env]).read_bytes()
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), expected)
+                def word(address): return struct.unpack_from('<I', raw, address-0x80004000)[0]
+                def signed(value): return (value&65535) if value&65535 < 32768 else (value&65535)-65536
+                self.setup_model()
+                self.uc.mem_write(0x4000, raw)
+                metric, init = word(gui+0x300), word(backend+0x128)
+                device = ((word(init)&65535)<<16) + signed(word(init+4))
+                hardware_init = word(device+0x10)
+                context = ((word(metric+4)&65535)<<16) + signed(word(metric+8))
+                def stub_panel(uc, address, size, user):
+                    uc.reg_write(UC_MIPS_REG_V0, 0)
+                    uc.reg_write(UC_MIPS_REG_PC, uc.reg_read(UC_MIPS_REG_RA))
+                hook = self.uc.hook_add(UC_HOOK_CODE,stub_panel,begin=hardware_init,end=hardware_init)
+                self.call(init, backend+0xe0)
+                self.uc.hook_del(hook)
+                self.put(backend_global, backend)
+                self.put(context+0x10, backend+0xe0)
+                self.put(0x81c00004, gui)
+                # Model the runtime scan pointer only; all queried code is original.
+                getter = word(gui+0x6b0)
+                screen_global = ((word(getter)&65535)<<16) + signed(word(getter+8))
+                self.put(screen_global, 0xa1f82000)
+                self.assertEqual(self.acquire(), 0)
+                self.assertEqual(self.description(), (0xa1f82000,240,320,480,1,0,2))
+                ran += 1
+        if not ran: self.skipTest('set optional 9588/9688 firmware environment variables')
 
 
 if __name__ == '__main__':
